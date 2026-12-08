@@ -8,6 +8,7 @@ import pytest
 from textual.widgets import ListView
 
 from ytm_player.config import KeyMap
+from ytm_player.config.settings import Settings
 
 # These tests exercise widgets, not audio. Importing the app should not
 # require the system libmpv library on developer machines or CI.
@@ -156,3 +157,28 @@ async def test_library_shortcut_reveals_hidden_playlists(sample_tracks):
         await pilot.pause()
         assert not app.query_one(PlaylistSidebar).has_class("hidden")
         assert app.focused is app.query_one("#ps-playlists-list", ListView)
+
+
+async def test_playlist_column_widths_follow_viewport(sample_track, monkeypatch):
+    monkeypatch.setattr("ytm_player.ui.widgets.track_table.get_settings", Settings)
+    tracks = [dict(sample_track, artist="Long artist " * 12, album="Holiday collection " * 12)]
+    app = _KeyboardApp(tracks)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        table = app.query_one("#library-tracks", TrackTable)
+
+        def check_widths():
+            widths = {col.key.value: col.get_render_width(table) for col in table.ordered_columns}
+            available = table.scrollable_size.width - widths["index"] - widths["duration"]
+            assert widths["title"] == (available * 4 + 9) // 10
+            assert abs(widths["artist"] - widths["album"]) <= 1
+            assert widths["title"] + widths["artist"] + widths["album"] == available
+
+        check_widths()
+        table.append_tracks(tracks * 60)
+        await pilot.pause()
+        assert table.show_vertical_scrollbar
+        check_widths()
+        await pilot.resize_terminal(90, 30)
+        await pilot.pause()
+        check_widths()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from math import ceil
 
 from textual.events import Click, MouseDown, MouseMove, MouseUp
 from textual.geometry import Size
@@ -98,7 +99,8 @@ class TrackTable(DataTable):
         self._resize_col: Column | None = None
         self._resize_start_x: int = 0
         self._resize_start_width: int = 0
-        self._title_manual_width: bool = False
+        self._column_weights: dict[str, int] = {}
+        self._manual_widths: set[str] = set()
 
     @property
     def tracks(self) -> list[dict]:
@@ -134,6 +136,16 @@ class TrackTable(DataTable):
         if self._show_album:
             self.add_column("Album", width=w(ui.col_album), key="album")
         self.add_column("Duration", width=w(ui.col_duration), key="duration")
+
+        if ui.col_title <= 0:
+            self._column_weights["title"] = 4
+        if self._show_album:
+            if ui.col_artist <= 0:
+                self._column_weights["artist"] = 3
+            if ui.col_album <= 0:
+                self._column_weights["album"] = 3
+        self.watch(self, "virtual_size", self._fit_columns)
+        self.watch(self, "show_vertical_scrollbar", self._fit_columns)
 
     # -- Data loading -----------------------------------------------------
 
@@ -273,25 +285,36 @@ class TrackTable(DataTable):
             pass
         self.refresh()
 
-    def _fill_title_column(self) -> None:
-        """Expand the Title column to fill any remaining table width."""
-        if self._resize_col is not None or self._title_manual_width:
-            return
-        if self.size.width == 0:
-            return
-        try:
-            title_col = self.columns.get("title")
-        except Exception:
-            return
-        if title_col is None:
+    def _fit_columns(self) -> None:
+        """Divide the viewport left after fixed columns among the flexible columns."""
+        if self._resize_col is not None or not self.scrollable_size.width:
             return
 
-        available = self.size.width - self._row_label_column_width
-        used = sum(col.get_render_width(self) for col in self.ordered_columns if col.key != "title")
-        remaining = available - used - 2 * self.cell_padding
-        if remaining > 10:
-            title_col.width = remaining
-            title_col.auto_width = False
+        weights = {
+            key: weight
+            for key, weight in self._column_weights.items()
+            if key not in self._manual_widths
+        }
+        available = self.scrollable_size.width - self._row_label_column_width
+        available -= sum(
+            col.get_render_width(self) for col in self.ordered_columns if col.key not in weights
+        )
+        total_weight = sum(weights.values())
+        padding = 2 * self.cell_padding
+        changed = False
+        for key, weight in weights.items():
+            # Round up in display order so Title receives at least its share.
+            render_width = ceil(available * weight / total_weight)
+            width = max(1, render_width - padding)
+            column = self.columns[key]
+            if column.auto_width or column.width != width:
+                column.width = width
+                column.auto_width = False
+                changed = True
+            available -= width + padding
+            total_weight -= weight
+        if changed:
+            self._invalidate_table()
 
     def _column_at_edge(self, x: int) -> Column | None:
         """Return the Column whose right edge is near *x*, or None."""
@@ -341,27 +364,23 @@ class TrackTable(DataTable):
         new_width = max(3, self._resize_start_width + delta - padding)
         self._resize_col.width = new_width
         self._resize_col.auto_width = False
-        self._fill_title_column()
         self._invalidate_table()
 
     def on_mouse_up(self, event: MouseUp) -> None:
         """End column resize."""
         if self._resize_col is not None:
-            col_key = getattr(self._resize_col.key, "value", self._resize_col.key)
-            if col_key == "title":
-                self._title_manual_width = True
+            if self._resize_col.get_render_width(self) != self._resize_start_width:
+                self._manual_widths.add(self._resize_col.key.value)
             self._resize_col = None
             self.release_mouse()
             self.suppress_click()
             event.stop()
-            self._fill_title_column()
-            self._invalidate_table()
+            self._fit_columns()
 
     def on_resize(self, event: object) -> None:
-        """Re-fill title column when widget is resized."""
-        self._title_manual_width = False
-        self._fill_title_column()
-        self._invalidate_table()
+        """Fit flexible columns to the resized viewport."""
+        self._manual_widths.discard("title")
+        self._fit_columns()
 
     def on_blur(self) -> None:
         """Clean up drag state if widget loses focus."""
